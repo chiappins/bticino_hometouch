@@ -680,7 +680,7 @@ class HometouchClient:
             )
             ssl_sock.sendall(invite_msg.encode())
 
-            ssl_sock.settimeout(2.0)
+            ssl_sock.settimeout(1.5)
             last_branch = branch
             start_t = time.time()
             camera_woken = False
@@ -919,8 +919,14 @@ class HometouchClient:
             sip_task = asyncio.create_task(
                 self.async_trigger_camera(duration=duration + 5, devaddr=devaddr)
             )
-            try:
-                await asyncio.wait_for(self.video_ready_event.wait(), timeout=8.0)
+            ready_task = asyncio.create_task(self.video_ready_event.wait())
+            done, _ = await asyncio.wait(
+                {sip_task, ready_task},
+                timeout=12.0,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+
+            if ready_task in done:
                 candidate = f"/tmp/bticino_camera_{devaddr}.sdp"
                 if os.path.exists(candidate):
                     sdp_path = candidate
@@ -928,21 +934,23 @@ class HometouchClient:
                 if os.path.exists("/tmp/bticino_camera.sdp"):
                     sdp_path = "/tmp/bticino_camera.sdp"
                     break
-            except asyncio.TimeoutError:
-                _LOGGER.info(
-                    "Tentativo %d/%d registrazione video (DEVADDR %s): citofono occupato o non pronto, riprovo tra 4s...",
-                    attempt,
-                    max_retries,
-                    devaddr,
-                )
-                self.stop_camera()
-                if sip_task and not sip_task.done():
-                    try:
-                        await asyncio.wait_for(sip_task, timeout=3.0)
-                    except Exception:
-                        pass
-                if attempt < max_retries:
-                    await asyncio.sleep(4.0)
+            else:
+                ready_task.cancel()
+
+            _LOGGER.info(
+                "Tentativo %d/%d registrazione video (DEVADDR %s): citofono occupato o non pronto, riprovo tra 4s...",
+                attempt,
+                max_retries,
+                devaddr,
+            )
+            self.stop_camera()
+            if not sip_task.done():
+                try:
+                    await asyncio.wait_for(sip_task, timeout=5.0)
+                except Exception:
+                    pass
+            if attempt < max_retries:
+                await asyncio.sleep(4.0)
 
         if not sdp_path:
             _LOGGER.warning(
@@ -957,7 +965,7 @@ class HometouchClient:
             "ffmpeg",
             "-y",
             "-loglevel", "error",
-            "-fflags", "nobuffer",
+            "-fflags", "+genpts+nobuffer",
             "-flags", "low_delay",
             "-analyzeduration", "1500000",
             "-probesize", "500000",
@@ -965,6 +973,7 @@ class HometouchClient:
             "-i", sdp_path,
             "-t", str(duration),
             "-c:v", "copy",
+            "-f", "mp4",
             "-movflags", "+faststart",
             filename,
         ]
