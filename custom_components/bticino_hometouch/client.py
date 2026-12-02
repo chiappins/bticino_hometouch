@@ -8,9 +8,11 @@ import hmac
 import logging
 import os
 import random
+import re
 import secrets
 import socket
 import ssl
+import threading
 import time
 import uuid
 from typing import Any, Callable
@@ -126,6 +128,37 @@ def _compute_digest(method: str, uri: str, realm: str, nonce: str, username: str
     return auth_hdr
 
 
+def _read_sip_message(sock: ssl.SSLSocket, buf: bytearray) -> tuple[str | None, bytearray]:
+    """Read one complete SIP message (headers + Content-Length body) from a TCP/TLS stream."""
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            return None, buf
+        buf.extend(chunk)
+
+    header_end = buf.index(b"\r\n\r\n") + 4
+    headers_raw = bytes(buf[:header_end]).decode("utf-8", errors="replace")
+    content_length = 0
+    for line in headers_raw.split("\r\n"):
+        low = line.lower()
+        if low.startswith("content-length:") or low.startswith("l:"):
+            try:
+                content_length = int(line.split(":", 1)[1].strip())
+            except ValueError:
+                pass
+
+    total_len = header_end + content_length
+    while len(buf) < total_len:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf.extend(chunk)
+
+    msg = bytes(buf[:total_len]).decode("utf-8", errors="replace")
+    del buf[:total_len]
+    return msg, buf
+
+
 def _parse_remote_sdp(data: str) -> dict[str, Any] | None:
     """Parse remote SDP parameters for video streaming."""
     try:
@@ -152,7 +185,7 @@ def _parse_remote_sdp(data: str) -> dict[str, Any] | None:
                 if len(parts) >= 4:
                     payload_type = parts[3]
             elif "a=crypto:1" in line and "inline:" in line:
-                crypto_key = line.split("inline:")[1].strip()
+                crypto_key = line.split("inline:")[1].strip().split()[0]
 
         if remote_ip and remote_port and crypto_key:
             return {
@@ -220,6 +253,8 @@ class HometouchClient:
         self.video_ready_event = asyncio.Event()
         self.last_sdp_path: str | None = None
         self.active_devaddr: str | None = None
+        self._video_stop_event = threading.Event()
+        self._video_lock = threading.Lock()
 
     @property
     def is_call_active(self) -> bool:
@@ -493,6 +528,10 @@ class HometouchClient:
         f = FRAME_STAIR_LIGHT.format(addr=self.gate_addr)
         return await self.send_command(f)
 
+    def stop_camera(self) -> None:
+        """Signal an active SIP camera session to terminate cleanly with BYE."""
+        self._video_stop_event.set()
+
     async def async_trigger_camera(self, duration: int = 10, devaddr: str = "20") -> bool:
         """Trigger outdoor camera streaming via SIP INVITE session."""
         loop = asyncio.get_running_loop()
@@ -509,9 +548,21 @@ class HometouchClient:
             _LOGGER.error("Certificato o chiave SIP mancante per autoaccensione camera (%s, %s)", self.cert_file, self.key_file)
             return False
 
+        if not self._video_lock.acquire(blocking=False):
+            _LOGGER.debug("Sessione video SIP già in corso, salto avvio duplicato")
+            return self.is_video_active
+
+        self._video_stop_event.clear()
         target_uri = f"sip:MHT@{self.sip_domain}"
         call_id = str(uuid.uuid4())
         cseq = 1
+        ssl_sock: ssl.SSLSocket | None = None
+        call_answered = False
+        remote_contact = target_uri
+        remote_to_header = f"<{target_uri}>"
+        record_routes: list[str] = []
+        local_ip = "0.0.0.0"
+        tag = uuid.uuid4().hex[:8]
 
         ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
         ctx.check_hostname = False
@@ -524,16 +575,17 @@ class HometouchClient:
             ssl_sock = ctx.wrap_socket(s, server_hostname=self.sip_server)
             ssl_sock.connect((self.sip_server, self.sip_port))
             local_ip = ssl_sock.getsockname()[0]
+            buf = bytearray()
 
             # 1. REGISTER
             branch = "z9hG4bK" + uuid.uuid4().hex[:12]
-            tag = uuid.uuid4().hex[:8]
+            reg_tag = uuid.uuid4().hex[:8]
             reg_msg = (
                 f"REGISTER sip:{self.sip_domain} SIP/2.0\r\n"
                 f"Via: SIP/2.0/TLS {local_ip}:5061;branch={branch};rport\r\n"
                 f"Route: <sip:{self.sip_server}:{self.sip_port};transport=tls;lr>\r\n"
                 f"Max-Forwards: 70\r\n"
-                f"From: <sip:{self.sip_user}@{self.sip_domain}>;tag={tag}\r\n"
+                f"From: <sip:{self.sip_user}@{self.sip_domain}>;tag={reg_tag}\r\n"
                 f"To: <sip:{self.sip_user}@{self.sip_domain}>\r\n"
                 f"Call-ID: {call_id}\r\n"
                 f"CSeq: {cseq} REGISTER\r\n"
@@ -543,8 +595,8 @@ class HometouchClient:
                 f"Content-Length: 0\r\n\r\n"
             )
             ssl_sock.sendall(reg_msg.encode())
-            resp = ssl_sock.recv(4096).decode(errors="replace")
-            if "401" in resp or "407" in resp:
+            resp, buf = _read_sip_message(ssl_sock, buf)
+            if resp and ("401" in resp.splitlines()[0] or "407" in resp.splitlines()[0]):
                 chal = _parse_digest_challenge(resp)
                 auth_hdr = _compute_digest(
                     "REGISTER",
@@ -563,7 +615,7 @@ class HometouchClient:
                     f"Via: SIP/2.0/TLS {local_ip}:5061;branch={branch};rport\r\n"
                     f"Route: <sip:{self.sip_server}:{self.sip_port};transport=tls;lr>\r\n"
                     f"Max-Forwards: 70\r\n"
-                    f"From: <sip:{self.sip_user}@{self.sip_domain}>;tag={tag}\r\n"
+                    f"From: <sip:{self.sip_user}@{self.sip_domain}>;tag={reg_tag}\r\n"
                     f"To: <sip:{self.sip_user}@{self.sip_domain}>\r\n"
                     f"Call-ID: {call_id}\r\n"
                     f"CSeq: {cseq} REGISTER\r\n"
@@ -574,18 +626,12 @@ class HometouchClient:
                     f"Content-Length: 0\r\n\r\n"
                 )
                 ssl_sock.sendall(reg_auth.encode())
-                ssl_sock.recv(4096)
+                _, buf = _read_sip_message(ssl_sock, buf)
 
             # 2. INVITE with Autoaccensione SDP (DEVADDR e TVCC a livello di sessione)
             cseq += 1
             branch = "z9hG4bK" + uuid.uuid4().hex[:12]
-            tag = uuid.uuid4().hex[:8]
             crypto_key = "W190ZXN0X2tleV9mb3Jfc3J0cF9saW5waG9uZTF="
-            # Cruciale per HOMETOUCH:
-            # - DEVADDR: indirizzo SCS del posto esterno (es. 20 Cancello, 21 Portoncino)
-            # - a=TVCC:1: flag essenziale CCTV che dice a HOMETOUCH di auto-rispondere e iniziare lo streaming video
-            # - a=inactive sull'audio: evita di far squillare il citofono interno come chiamata vocale
-            # - a=recvonly sul video: ricezione flusso H264
             sdp_body = (
                 "v=0\r\n"
                 f"o={self.sip_user} 123456 654321 IN IP4 {local_ip}\r\n"
@@ -631,197 +677,208 @@ class HometouchClient:
             start_t = time.time()
             camera_woken = False
             ringing_start = None
-            remote_to_header = f"<{target_uri}>"
-            record_route = None
 
-            while time.time() - start_t < (duration + 10):
+            while time.time() - start_t < 15:
+                if self._video_stop_event.is_set():
+                    break
                 try:
-                    data = ssl_sock.recv(4096).decode(errors="replace")
+                    data, buf = _read_sip_message(ssl_sock, buf)
                     if not data:
                         break
-                    _LOGGER.debug("SIP Camera response: %s", data[:300].replace("\r\n", " "))
-
-                    if "v=0" in data:
-                        sdp_idx = data.find("v=0")
-                        _LOGGER.info("Trovato SDP remoto da HOMETOUCH:\n%s", data[sdp_idx:])
-
-                    for line in data.splitlines():
-                        lower = line.lower()
-                        if lower.startswith("record-route:"):
-                            record_route = line.split(":", 1)[1].strip()
-                        elif lower.startswith("to:") or lower.startswith("t:"):
-                            remote_to_header = line.split(":", 1)[1].strip()
-
-                    if "407 Proxy Authentication Required" in data or "401 Unauthorized" in data:
-                        chal = _parse_digest_challenge(data)
-                        auth_hdr = _compute_digest(
-                            "INVITE",
-                            target_uri,
-                            chal.get("realm", self.sip_domain),
-                            chal.get("nonce", ""),
-                            self.sip_user or "",
-                            self.sip_pass or "",
-                            qop=chal.get("qop"),
-                            opaque=chal.get("opaque"),
-                        )
-                        cseq += 1
-                        last_branch = "z9hG4bK" + uuid.uuid4().hex[:12]
-                        route_hdr = f"Route: {record_route}\r\n" if record_route else f"Route: <sip:{self.sip_server}:{self.sip_port};transport=tls;lr>\r\n"
-                        invite_auth = (
-                            f"INVITE {target_uri} SIP/2.0\r\n"
+                except socket.timeout:
+                    if ringing_start and (time.time() - ringing_start >= 10):
+                        _LOGGER.warning("Timeout in attesa di 200 Ok dopo Ringing, invio CANCEL")
+                        cancel_msg = (
+                            f"CANCEL {target_uri} SIP/2.0\r\n"
                             f"Via: SIP/2.0/TLS {local_ip}:5061;branch={last_branch};rport\r\n"
-                            f"{route_hdr}"
+                            f"Route: <sip:{self.sip_server}:{self.sip_port};transport=tls;lr>\r\n"
                             f"Max-Forwards: 70\r\n"
                             f"From: <sip:{self.sip_user}@{self.sip_domain}>;tag={tag}\r\n"
                             f"To: <{target_uri}>\r\n"
                             f"Call-ID: {call_id}\r\n"
-                            f"CSeq: {cseq} INVITE\r\n"
-                            f"Proxy-Authorization: {auth_hdr}\r\n"
-                            f"Contact: <sip:{self.sip_user}@{local_ip}:5061;transport=tls>\r\n"
-                            f"Content-Type: application/sdp\r\n"
-                            f"User-Agent: DoorEntryTouch/1.9.2\r\n"
-                            f"Content-Length: {len(sdp_bytes)}\r\n\r\n"
-                            f"{sdp_body}"
-                        )
-                        ssl_sock.sendall(invite_auth.encode())
-
-                    elif "180 Ringing" in data:
-                        camera_woken = True
-                        _LOGGER.info("Ricevuto 180 Ringing per autoaccensione camera (DEVADDR: %s):\n%s", devaddr, data)
-                        if ringing_start is None:
-                            ringing_start = time.time()
-
-                        # In SIP intercoms, video is transmitted during 180 Ringing (early media).
-                        # We keep the session active until duration has elapsed.
-                        if time.time() - start_t >= duration:
-                            _LOGGER.info("Durata autoaccensione camera raggiunta (%ds), invio CANCEL per chiudere", duration)
-                            route_hdr = f"Route: {record_route}\r\n" if record_route else f"Route: <sip:{self.sip_server}:{self.sip_port};transport=tls;lr>\r\n"
-                            cancel_msg = (
-                                f"CANCEL {target_uri} SIP/2.0\r\n"
-                                f"Via: SIP/2.0/TLS {local_ip}:5061;branch={last_branch};rport\r\n"
-                                f"{route_hdr}"
-                                f"Max-Forwards: 70\r\n"
-                                f"From: <sip:{self.sip_user}@{self.sip_domain}>;tag={tag}\r\n"
-                                f"To: <{target_uri}>\r\n"
-                                f"Call-ID: {call_id}\r\n"
-                                f"CSeq: {cseq} CANCEL\r\n"
-                                f"User-Agent: DoorEntryTouch/1.9.2\r\n"
-                                f"Content-Length: 0\r\n\r\n"
-                            )
-                            ssl_sock.sendall(cancel_msg.encode())
-                            break
-
-                    elif "200 OK" in data:
-                        _LOGGER.info("Telecamera svegliata con successo via SIP INVITE! Risposta HOMETOUCH:\n%s", data)
-                        camera_woken = True
-                        route_hdr = f"Route: {record_route}\r\n" if record_route else f"Route: <sip:{self.sip_server}:{self.sip_port};transport=tls;lr>\r\n"
-                        ack_msg = (
-                            f"ACK {target_uri} SIP/2.0\r\n"
-                            f"Via: SIP/2.0/TLS {local_ip}:5061;branch=z9hG4bK{uuid.uuid4().hex[:12]};rport\r\n"
-                            f"{route_hdr}"
-                            f"Max-Forwards: 70\r\n"
-                            f"From: <sip:{self.sip_user}@{self.sip_domain}>;tag={tag}\r\n"
-                            f"To: {remote_to_header}\r\n"
-                            f"Call-ID: {call_id}\r\n"
-                            f"CSeq: {cseq} ACK\r\n"
+                            f"CSeq: {cseq} CANCEL\r\n"
                             f"User-Agent: DoorEntryTouch/1.9.2\r\n"
                             f"Content-Length: 0\r\n\r\n"
                         )
-                        ssl_sock.sendall(ack_msg.encode())
-
-                        sdp_info = _parse_remote_sdp(data)
-                        if sdp_info:
-                            remote_ip = sdp_info["remote_ip"]
-                            remote_port = sdp_info["remote_port"]
-                            crypto_key = sdp_info["crypto_key"]
-                            payload_type = sdp_info["payload_type"]
-
-                            try:
-                                punch_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                                punch_sock.bind(("", 9078))
-                                punch_sock.sendto(b"\x80\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", (remote_ip, remote_port))
-                                punch_sock.close()
-                            except Exception as e:
-                                _LOGGER.debug("Pinhole NAT send: %s", e)
-
-                            sdp_content = (
-                                "v=0\r\n"
-                                "o=- 0 0 IN IP4 127.0.0.1\r\n"
-                                "s=BTicino HOMETOUCH Video\r\n"
-                                f"c=IN IP4 {remote_ip}\r\n"
-                                "t=0 0\r\n"
-                                f"m=video 9078 RTP/SAVP {payload_type}\r\n"
-                                f"a=rtpmap:{payload_type} H264/90000\r\n"
-                                f"a=fmtp:{payload_type} profile-level-id=42801F\r\n"
-                                f"a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{crypto_key}\r\n"
-                            )
-                            sdp_path = f"/tmp/bticino_camera_{devaddr}.sdp"
-                            try:
-                                with open(sdp_path, "w") as f:
-                                    f.write(sdp_content)
-                                with open("/tmp/bticino_camera.sdp", "w") as f:
-                                    f.write(sdp_content)
-                                self.last_sdp_path = sdp_path
-                                _LOGGER.info("Creato file SDP video per Home Assistant: %s", sdp_path)
-                            except Exception as err:
-                                _LOGGER.error("Errore salvataggio file SDP: %s", err)
-
-                        self.is_video_active = True
-                        self.active_devaddr = devaddr
-                        if loop and loop.is_running():
-                            loop.call_soon_threadsafe(self.video_ready_event.set)
-
-                        time.sleep(duration)
-
-                        cseq += 1
-                        route_hdr = f"Route: {record_route}\r\n" if record_route else f"Route: <sip:{self.sip_server}:{self.sip_port};transport=tls;lr>\r\n"
-                        bye_msg = (
-                            f"BYE {target_uri} SIP/2.0\r\n"
-                            f"Via: SIP/2.0/TLS {local_ip}:5061;branch=z9hG4bK{uuid.uuid4().hex[:12]};rport\r\n"
-                            f"{route_hdr}"
-                            f"Max-Forwards: 70\r\n"
-                            f"From: <sip:{self.sip_user}@{self.sip_domain}>;tag={tag}\r\n"
-                            f"To: {remote_to_header}\r\n"
-                            f"Call-ID: {call_id}\r\n"
-                            f"CSeq: {cseq} BYE\r\n"
-                            f"User-Agent: DoorEntryTouch/1.9.2\r\n"
-                            f"Content-Length: 0\r\n\r\n"
-                        )
-                        ssl_sock.sendall(bye_msg.encode())
+                        ssl_sock.sendall(cancel_msg.encode())
                         break
-                except socket.timeout:
-                    if ringing_start:
-                        if time.time() - start_t >= duration:
-                            _LOGGER.info("Durata streaming camera terminata (%ds), chiusura sessione con CANCEL", duration)
-                            route_hdr = f"Route: {record_route}\r\n" if record_route else f"Route: <sip:{self.sip_server}:{self.sip_port};transport=tls;lr>\r\n"
-                            cancel_msg = (
-                                f"CANCEL {target_uri} SIP/2.0\r\n"
-                                f"Via: SIP/2.0/TLS {local_ip}:5061;branch={last_branch};rport\r\n"
-                                f"{route_hdr}"
-                                f"Max-Forwards: 70\r\n"
-                                f"From: <sip:{self.sip_user}@{self.sip_domain}>;tag={tag}\r\n"
-                                f"To: <{target_uri}>\r\n"
-                                f"Call-ID: {call_id}\r\n"
-                                f"CSeq: {cseq} CANCEL\r\n"
-                                f"User-Agent: DoorEntryTouch/1.9.2\r\n"
-                                f"Content-Length: 0\r\n\r\n"
-                            )
-                            ssl_sock.sendall(cancel_msg.encode())
-                            break
-                        continue
-                    continue
                     continue
 
-            ssl_sock.close()
+                status_line = data.splitlines()[0]
+                _LOGGER.debug("SIP Camera response: %s", status_line)
+
+                msg_routes: list[str] = []
+                for line in data.splitlines():
+                    lower = line.lower()
+                    if lower.startswith("record-route:"):
+                        msg_routes.append(line.split(":", 1)[1].strip())
+                    elif lower.startswith("to:") or lower.startswith("t:"):
+                        remote_to_header = line.split(":", 1)[1].strip()
+                    elif lower.startswith("contact:") or lower.startswith("m:"):
+                        cval = line.split(":", 1)[1].strip()
+                        m = re.search(r"<([^>]+)>", cval)
+                        if m:
+                            remote_contact = m.group(1)
+                if msg_routes:
+                    record_routes = msg_routes
+
+                if " 407 " in status_line or " 401 " in status_line:
+                    chal = _parse_digest_challenge(data)
+                    auth_hdr = _compute_digest(
+                        "INVITE",
+                        target_uri,
+                        chal.get("realm", self.sip_domain),
+                        chal.get("nonce", ""),
+                        self.sip_user or "",
+                        self.sip_pass or "",
+                        qop=chal.get("qop"),
+                        opaque=chal.get("opaque"),
+                    )
+                    cseq += 1
+                    last_branch = "z9hG4bK" + uuid.uuid4().hex[:12]
+                    invite_auth = (
+                        f"INVITE {target_uri} SIP/2.0\r\n"
+                        f"Via: SIP/2.0/TLS {local_ip}:5061;branch={last_branch};rport\r\n"
+                        f"Route: <sip:{self.sip_server}:{self.sip_port};transport=tls;lr>\r\n"
+                        f"Max-Forwards: 70\r\n"
+                        f"From: <sip:{self.sip_user}@{self.sip_domain}>;tag={tag}\r\n"
+                        f"To: <{target_uri}>\r\n"
+                        f"Call-ID: {call_id}\r\n"
+                        f"CSeq: {cseq} INVITE\r\n"
+                        f"Proxy-Authorization: {auth_hdr}\r\n"
+                        f"Contact: <sip:{self.sip_user}@{local_ip}:5061;transport=tls>\r\n"
+                        f"Content-Type: application/sdp\r\n"
+                        f"User-Agent: DoorEntryTouch/1.9.2\r\n"
+                        f"Content-Length: {len(sdp_bytes)}\r\n\r\n"
+                        f"{sdp_body}"
+                    )
+                    ssl_sock.sendall(invite_auth.encode())
+
+                elif " 180 " in status_line:
+                    camera_woken = True
+                    if ringing_start is None:
+                        ringing_start = time.time()
+                    _LOGGER.info("Ricevuto 180 Ringing per autoaccensione camera (DEVADDR: %s)", devaddr)
+
+                elif " 200 " in status_line:
+                    _LOGGER.info("Telecamera svegliata con successo via SIP INVITE (DEVADDR: %s)", devaddr)
+                    camera_woken = True
+                    call_answered = True
+                    route_hdrs = "".join(f"Route: {rr}\r\n" for rr in reversed(record_routes))
+                    if not route_hdrs:
+                        route_hdrs = f"Route: <sip:{self.sip_server}:{self.sip_port};transport=tls;lr>\r\n"
+
+                    ack_msg = (
+                        f"ACK {remote_contact} SIP/2.0\r\n"
+                        f"Via: SIP/2.0/TLS {local_ip}:5061;branch=z9hG4bK{uuid.uuid4().hex[:12]};rport\r\n"
+                        f"{route_hdrs}"
+                        f"Max-Forwards: 70\r\n"
+                        f"From: <sip:{self.sip_user}@{self.sip_domain}>;tag={tag}\r\n"
+                        f"To: {remote_to_header}\r\n"
+                        f"Call-ID: {call_id}\r\n"
+                        f"CSeq: {cseq} ACK\r\n"
+                        f"User-Agent: DoorEntryTouch/1.9.2\r\n"
+                        f"Content-Length: 0\r\n\r\n"
+                    )
+                    ssl_sock.sendall(ack_msg.encode())
+
+                    sdp_info = _parse_remote_sdp(data)
+                    if sdp_info:
+                        remote_ip = sdp_info["remote_ip"]
+                        remote_port = sdp_info["remote_port"]
+                        remote_crypto = sdp_info["crypto_key"]
+
+                        # Punch NAT pinhole from local UDP 9078 -> Azure relay, then release port for FFmpeg
+                        try:
+                            punch_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                            punch_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                            punch_sock.bind(("0.0.0.0", 9078))
+                            for _ in range(3):
+                                punch_sock.sendto(
+                                    b"\x80\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+                                    (remote_ip, remote_port),
+                                )
+                                time.sleep(0.03)
+                            punch_sock.close()
+                        except Exception as e:
+                            _LOGGER.debug("Pinhole NAT send: %s", e)
+
+                        sdp_content = (
+                            "v=0\r\n"
+                            "o=- 0 0 IN IP4 127.0.0.1\r\n"
+                            "s=BTicino HOMETOUCH Video\r\n"
+                            "c=IN IP4 0.0.0.0\r\n"
+                            "t=0 0\r\n"
+                            "m=video 9078 RTP/SAVP 96 97\r\n"
+                            "a=rtpmap:96 H264/90000\r\n"
+                            "a=fmtp:96 profile-level-id=42801F\r\n"
+                            "a=rtpmap:97 H264/90000\r\n"
+                            "a=fmtp:97 profile-level-id=42801F\r\n"
+                            f"a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{remote_crypto}\r\n"
+                        )
+                        sdp_path = f"/tmp/bticino_camera_{devaddr}.sdp"
+                        try:
+                            with open(sdp_path, "w") as f:
+                                f.write(sdp_content)
+                            with open("/tmp/bticino_camera.sdp", "w") as f:
+                                f.write(sdp_content)
+                            self.last_sdp_path = sdp_path
+                            _LOGGER.info("Creato file SDP video per Home Assistant: %s (relay %s:%s)", sdp_path, remote_ip, remote_port)
+                        except Exception as err:
+                            _LOGGER.error("Errore salvataggio file SDP: %s", err)
+                    else:
+                        _LOGGER.warning("200 Ok ricevuto ma SDP remoto non trovato o incompleto")
+
+                    self.is_video_active = True
+                    self.active_devaddr = devaddr
+                    if loop and loop.is_running():
+                        loop.call_soon_threadsafe(self.video_ready_event.set)
+
+                    # Keep call alive up to duration seconds or until stop_camera() is called
+                    self._video_stop_event.wait(timeout=duration)
+                    break
+
+                elif any(f" {code} " in status_line for code in ("403", "404", "480", "486", "487", "500", "503", "603")):
+                    _LOGGER.warning("Chiamata video SIP rifiutata dal citofono: %s", status_line)
+                    break
+
             return camera_woken
         except Exception as err:
             _LOGGER.error("Errore durante attivazione sessione SIP camera: %s", err)
             return False
         finally:
+            if call_answered and ssl_sock:
+                try:
+                    cseq += 1
+                    route_hdrs = "".join(f"Route: {rr}\r\n" for rr in reversed(record_routes))
+                    if not route_hdrs:
+                        route_hdrs = f"Route: <sip:{self.sip_server}:{self.sip_port};transport=tls;lr>\r\n"
+                    bye_msg = (
+                        f"BYE {remote_contact} SIP/2.0\r\n"
+                        f"Via: SIP/2.0/TLS {local_ip}:5061;branch=z9hG4bK{uuid.uuid4().hex[:12]};rport\r\n"
+                        f"{route_hdrs}"
+                        f"Max-Forwards: 70\r\n"
+                        f"From: <sip:{self.sip_user}@{self.sip_domain}>;tag={tag}\r\n"
+                        f"To: {remote_to_header}\r\n"
+                        f"Call-ID: {call_id}\r\n"
+                        f"CSeq: {cseq} BYE\r\n"
+                        f"User-Agent: DoorEntryTouch/1.9.2\r\n"
+                        f"Content-Length: 0\r\n\r\n"
+                    )
+                    ssl_sock.sendall(bye_msg.encode())
+                    _LOGGER.debug("Inviato BYE per chiusura pulita sessione video SIP")
+                except Exception as bye_err:
+                    _LOGGER.debug("Errore invio BYE: %s", bye_err)
+            if ssl_sock:
+                try:
+                    ssl_sock.close()
+                except Exception:
+                    pass
             self.is_video_active = False
             self.active_devaddr = None
             if loop and loop.is_running():
                 loop.call_soon_threadsafe(self.video_ready_event.clear)
+            self._video_lock.release()
 
     async def start_monitoring(self) -> None:
         """Start background task to monitor doorbell events via local OpenWebNet connection."""
