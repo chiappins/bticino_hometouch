@@ -999,14 +999,15 @@ class HometouchClient:
                 what = parts[0]
                 where = parts[1] if len(parts) > 1 else None
 
-                # Chiamate da posto esterno (es. *8*9#1#2*21## o *8*9#1#4*20## o *8*40*20##)
-                if what.startswith("9#") or what == "40" or what in ("1", "1#", "2", "2#"):
+                # Chiamate reali da posto esterno (es. *8*9#1#2*21## o *8*9#1#4*20## o *8*40*20##)
+                # Nota: i codici 1/2 sono attivazioni audio/video (autoaccensione), NON squilli del campanello
+                if what.startswith("9#") or what == "40":
                     is_call_start = True
                     target_addr = where
                 elif what == "41" or what in ("0", "0#") or what.startswith("0#"):
                     is_call_end = True
                     target_addr = where
-            elif body in ("91", "1"):
+            elif body == "91":
                 is_call_start = True
             elif body in ("92", "0"):
                 is_call_end = True
@@ -1014,6 +1015,12 @@ class HometouchClient:
                 is_call_start = True
             elif OWN_CALL_END_PATTERN in frame:
                 is_call_end = True
+
+        if is_call_start and (self.is_video_active or self._video_lock.locked()):
+            _LOGGER.debug(
+                "Ignoro evento bus %s durante autoaccensione video SIP attiva", frame
+            )
+            return
 
         if is_call_start:
             source = "Citofono"
