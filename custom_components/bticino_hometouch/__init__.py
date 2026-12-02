@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import logging
 import os
+
+import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.helpers import config_validation as cv
 
 from .client import HometouchClient
 from .const import (
@@ -98,8 +101,49 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "client": client,
     }
 
-    # Register platforms (lock, button, binary_sensor)
+    # Register platforms (lock, button, binary_sensor, camera)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    if not hass.services.has_service(DOMAIN, "record_video"):
+        record_schema = vol.Schema(
+            {
+                vol.Required("filename"): cv.string,
+                vol.Optional("duration", default=20): vol.All(
+                    vol.Coerce(int), vol.Range(min=5, max=30)
+                ),
+                vol.Optional("devaddr", default="20"): cv.string,
+            }
+        )
+
+        async def _handle_record_video(call: ServiceCall) -> None:
+            filename: str = call.data["filename"]
+            duration: int = call.data["duration"]
+            devaddr: str = call.data["devaddr"]
+
+            # Use the first active HometouchClient instance
+            entries = hass.data.get(DOMAIN, {})
+            target_client: HometouchClient | None = None
+            for item in entries.values():
+                if isinstance(item, dict) and "client" in item:
+                    target_client = item["client"]
+                    break
+
+            if not target_client:
+                _LOGGER.error("Nessun client BTicino HOMETOUCH attivo per record_video")
+                return
+
+            await target_client.async_record_video(
+                filename=filename,
+                duration=duration,
+                devaddr=devaddr,
+            )
+
+        hass.services.async_register(
+            DOMAIN,
+            "record_video",
+            _handle_record_video,
+            schema=record_schema,
+        )
 
     entry.async_on_unload(entry.add_update_listener(update_listener))
 
@@ -115,6 +159,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         client: HometouchClient | None = data.get("client")
         if client:
             await client.stop_monitoring()
+        if not hass.data.get(DOMAIN) and hass.services.has_service(DOMAIN, "record_video"):
+            hass.services.async_remove(DOMAIN, "record_video")
 
     return unload_ok
 

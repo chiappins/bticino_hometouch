@@ -884,10 +884,134 @@ class HometouchClient:
                     pass
             self.is_video_active = False
             self.active_devaddr = None
-            self._last_video_end_ts = time.monotonic()
+            if call_answered:
+                self._last_video_end_ts = time.monotonic()
             if loop and loop.is_running():
                 loop.call_soon_threadsafe(self.video_ready_event.clear)
             self._video_lock.release()
+
+    async def async_record_video(
+        self,
+        filename: str,
+        duration: int = 20,
+        devaddr: str = "20",
+        max_retries: int = 6,
+    ) -> bool:
+        """Record an MP4 clip directly from the SIP SRTP H.264 stream with automatic busy retry."""
+        duration = max(5, min(int(duration), 30))
+        devaddr = str(devaddr)
+
+        parent_dir = os.path.dirname(filename)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+
+        sdp_path: str | None = None
+        sip_task: asyncio.Task | None = None
+
+        for attempt in range(1, max_retries + 1):
+            if self.is_video_active and self.active_devaddr == devaddr:
+                candidate = f"/tmp/bticino_camera_{devaddr}.sdp"
+                if os.path.exists(candidate):
+                    sdp_path = candidate
+                    break
+
+            self.video_ready_event.clear()
+            sip_task = asyncio.create_task(
+                self.async_trigger_camera(duration=duration + 5, devaddr=devaddr)
+            )
+            try:
+                await asyncio.wait_for(self.video_ready_event.wait(), timeout=8.0)
+                candidate = f"/tmp/bticino_camera_{devaddr}.sdp"
+                if os.path.exists(candidate):
+                    sdp_path = candidate
+                    break
+                if os.path.exists("/tmp/bticino_camera.sdp"):
+                    sdp_path = "/tmp/bticino_camera.sdp"
+                    break
+            except asyncio.TimeoutError:
+                _LOGGER.info(
+                    "Tentativo %d/%d registrazione video (DEVADDR %s): citofono occupato o non pronto, riprovo tra 4s...",
+                    attempt,
+                    max_retries,
+                    devaddr,
+                )
+                self.stop_camera()
+                if sip_task and not sip_task.done():
+                    try:
+                        await asyncio.wait_for(sip_task, timeout=3.0)
+                    except Exception:
+                        pass
+                if attempt < max_retries:
+                    await asyncio.sleep(4.0)
+
+        if not sdp_path:
+            _LOGGER.warning(
+                "Impossibile avviare registrazione video su %s dopo %d tentativi (DEVADDR %s)",
+                filename,
+                max_retries,
+                devaddr,
+            )
+            return False
+
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-loglevel", "error",
+            "-fflags", "nobuffer",
+            "-flags", "low_delay",
+            "-analyzeduration", "1500000",
+            "-probesize", "500000",
+            "-protocol_whitelist", "file,udp,rtp,crypto,srtp",
+            "-i", sdp_path,
+            "-t", str(duration),
+            "-c:v", "copy",
+            "-movflags", "+faststart",
+            filename,
+        ]
+        proc = None
+        try:
+            _LOGGER.info(
+                "Avvio registrazione video %s (%ds, DEVADDR %s)...",
+                filename,
+                duration,
+                devaddr,
+            )
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=duration + 12)
+            if proc.returncode == 0 and os.path.exists(filename) and os.path.getsize(filename) > 0:
+                size_kb = os.path.getsize(filename) / 1024
+                _LOGGER.info(
+                    "Registrazione video completata: %s (%.1f KB)",
+                    filename,
+                    size_kb,
+                )
+                return True
+            err_msg = stderr.decode(errors="replace")[-500:] if stderr else ""
+            _LOGGER.warning(
+                "Registrazione video fallita (exit=%s) per %s: %s",
+                proc.returncode,
+                filename,
+                err_msg,
+            )
+            return False
+        except asyncio.TimeoutError:
+            _LOGGER.warning("Timeout FFmpeg durante registrazione video %s", filename)
+            if proc:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
+            return os.path.exists(filename) and os.path.getsize(filename) > 0
+        except Exception as exc:
+            _LOGGER.error("Errore durante registrazione video %s: %s", filename, exc)
+            return False
+        finally:
+            self.stop_camera()
 
     async def start_monitoring(self) -> None:
         """Start background task to monitor doorbell events via local OpenWebNet connection."""

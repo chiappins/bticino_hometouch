@@ -1,0 +1,36 @@
+record_video:
+  name: Registra video citofono
+  description: >-
+    Avvia una sessione SIP verso il posto esterno e registra direttamente lo
+    stream H.264 in un file MP4 (con retry automatico se il bus è occupato e
+    chiusura BYE immediata al termine).
+  fields:
+    filename:
+      name: Percorso file MP4
+      description: Percorso completo del file da salvare (es. /media/citofono/clip.mp4). Le cartelle mancanti vengono create automaticamente.
+      required: true
+      example: "/media/citofono/campanello.mp4"
+      selector:
+        text:
+    duration:
+      name: Durata (secondi)
+      description: Durata massima della registrazione in secondi (da 5 a 30 secondi).
+      required: false
+      default: 20
+      selector:
+        number:
+          min: 5
+          max: 30
+          unit_of_measurement: s
+    devaddr:
+      name: Posto esterno (DEVADDR)
+      description: Indirizzo SCS del posto esterno da registrare (20 = Cancello, 21 = Portoncino).
+      required: false
+      default: "20"
+      selector:
+        select:
+          options:
+            - label: "Cancello (20)"
+              value: "20"
+            - label: "Portoncino (21)"
+              value: "21"
