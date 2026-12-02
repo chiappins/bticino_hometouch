@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 
 from aiohttp import web
 from homeassistant.components.camera import Camera, CameraEntityFeature
@@ -20,6 +21,7 @@ _LOGGER = logging.getLogger(__name__)
 
 JPEG_START = b"\xff\xd8"
 JPEG_END = b"\xff\xd9"
+MAX_STREAM_DURATION = 30  # Hard safety limit (seconds) to keep condo bus free
 FFMPEG_INPUT_ARGS = [
     "-y",
     "-loglevel", "error",
@@ -31,6 +33,123 @@ FFMPEG_INPUT_ARGS = [
 ]
 
 
+class _LocalH264StreamRelay:
+    """Loopback-only HTTP MPEG-TS relay exposing the SIP SRTP H.264 feed to HomeKit/HA."""
+
+    def __init__(self, hass: HomeAssistant, client: HometouchClient) -> None:
+        self._hass = hass
+        self._client = client
+        self._runner: web.AppRunner | None = None
+        self.port: int | None = None
+        self.is_streaming = False
+
+    async def async_start(self) -> None:
+        """Start the loopback HTTP server on an ephemeral port."""
+        app = web.Application()
+        app.router.add_get("/stream/{devaddr}", self._handle_stream)
+        self._runner = web.AppRunner(app, access_log=None)
+        await self._runner.setup()
+        site = web.TCPSite(self._runner, "127.0.0.1", 0)
+        await site.start()
+        if site._server and site._server.sockets:
+            self.port = site._server.sockets[0].getsockname()[1]
+            _LOGGER.debug("Avviato relay video locale su http://127.0.0.1:%s", self.port)
+
+    async def async_stop(self) -> None:
+        """Stop the loopback HTTP server cleanly."""
+        self._client.stop_camera()
+        if self._runner:
+            await self._runner.cleanup()
+            self._runner = None
+            self.port = None
+
+    async def _ensure_sdp(self, devaddr: str, duration: int) -> str | None:
+        """Wake up intercom via SIP and wait for the SDP file."""
+        if not self._client.is_video_active or self._client.active_devaddr != devaddr:
+            if self._client.is_video_active:
+                self._client.stop_camera()
+                await asyncio.sleep(0.5)
+
+            self._client.video_ready_event.clear()
+            self._hass.async_create_task(
+                self._client.async_trigger_camera(duration=duration, devaddr=devaddr)
+            )
+            try:
+                await asyncio.wait_for(self._client.video_ready_event.wait(), timeout=8.0)
+            except asyncio.TimeoutError:
+                _LOGGER.warning("Timeout attesa attivazione video SIP (DEVADDR %s)", devaddr)
+                return None
+
+        sdp_path = f"/tmp/bticino_camera_{devaddr}.sdp"
+        if os.path.exists(sdp_path):
+            return sdp_path
+        if os.path.exists("/tmp/bticino_camera.sdp"):
+            return "/tmp/bticino_camera.sdp"
+        return None
+
+    async def _handle_stream(self, request: web.Request) -> web.StreamResponse:
+        """Serve H.264 MPEG-TS remuxed directly from SIP SRTP (used by HomeKit Bridge / HA stream)."""
+        devaddr = request.match_info.get("devaddr", "20")
+        sdp_path = await self._ensure_sdp(devaddr, duration=MAX_STREAM_DURATION)
+        if not sdp_path:
+            return web.Response(status=503, text="SIP video unavailable")
+
+        response = web.StreamResponse(
+            status=200,
+            reason="OK",
+            headers={
+                "Content-Type": "video/mp2t",
+                "Cache-Control": "no-cache",
+            },
+        )
+        await response.prepare(request)
+
+        cmd = [
+            "ffmpeg",
+            *FFMPEG_INPUT_ARGS,
+            "-i", sdp_path,
+            "-c:v", "copy",
+            "-f", "mpegts",
+            "pipe:1",
+        ]
+
+        proc = None
+        self.is_streaming = True
+        started = time.monotonic()
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            assert proc.stdout is not None
+            while time.monotonic() - started < MAX_STREAM_DURATION:
+                try:
+                    chunk = await asyncio.wait_for(proc.stdout.read(16384), timeout=8.0)
+                except asyncio.TimeoutError:
+                    _LOGGER.debug("Timeout lettura stream MPEG-TS locale (DEVADDR %s)", devaddr)
+                    break
+                if not chunk:
+                    break
+                await response.write(chunk)
+        except (ConnectionResetError, asyncio.CancelledError):
+            _LOGGER.debug("Client disconnesso dal relay video locale (DEVADDR %s)", devaddr)
+        except Exception as exc:
+            _LOGGER.debug("Errore relay video locale (DEVADDR %s): %s", devaddr, exc)
+        finally:
+            self.is_streaming = False
+            if proc:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
+            # Immediately send SIP BYE so the condo intercom bus is released right away
+            self._client.stop_camera()
+
+        return response
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -39,10 +158,15 @@ async def async_setup_entry(
     """Set up the BTicino HOMETOUCH camera platform."""
     client: HometouchClient = hass.data[DOMAIN][entry.entry_id]["client"]
 
+    relay = _LocalH264StreamRelay(hass, client)
+    await relay.async_start()
+    entry.async_on_unload(relay.async_stop)
+
     entities = [
         HometouchCamera(
             client=client,
             entry=entry,
+            relay=relay,
             devaddr="20",
             name="Telecamera Cancello",
             unique_id_suffix="camera",
@@ -51,6 +175,7 @@ async def async_setup_entry(
         HometouchCamera(
             client=client,
             entry=entry,
+            relay=relay,
             devaddr="21",
             name="Telecamera Portoncino",
             unique_id_suffix="camera_secondary",
@@ -70,6 +195,7 @@ class HometouchCamera(Camera):
         self,
         client: HometouchClient,
         entry: ConfigEntry,
+        relay: _LocalH264StreamRelay,
         devaddr: str,
         name: str,
         unique_id_suffix: str,
@@ -79,22 +205,14 @@ class HometouchCamera(Camera):
         super().__init__()
         self._client = client
         self._entry = entry
+        self._relay = relay
         self._devaddr = devaddr
         self._attr_name = name
         self._attr_icon = icon
         self._attr_unique_id = f"{entry.entry_id}_{unique_id_suffix}"
+        self._attr_supported_features = CameraEntityFeature.STREAM
         self._last_image: bytes | None = None
         self._streaming_mjpeg = False
-
-        custom_url = self._entry.options.get(
-            CONF_STREAM_URL, self._entry.data.get(CONF_STREAM_URL, "")
-        )
-        # Only enable HLS/WebRTC STREAM feature if the user configured a custom RTSP/HTTP URL.
-        # For native SIP SRTP video we use low-latency direct MJPEG streaming via FFmpeg.
-        if custom_url:
-            self._attr_supported_features = CameraEntityFeature.STREAM
-        else:
-            self._attr_supported_features = CameraEntityFeature(0)
 
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, entry.entry_id)},
@@ -120,10 +238,12 @@ class HometouchCamera(Camera):
         return None
 
     async def stream_source(self) -> str | None:
-        """Return the source stream URL (only used when custom stream URL is set)."""
+        """Return the source stream URL (custom URL or local H.264 MPEG-TS relay for HomeKit/HA)."""
         custom_url = self._get_custom_url()
         if custom_url:
             return custom_url
+        if self._relay.port:
+            return f"http://127.0.0.1:{self._relay.port}/stream/{self._devaddr}"
         return None
 
     async def _ensure_sip_video(self, duration: int = 10) -> str | None:
@@ -153,11 +273,11 @@ class HometouchCamera(Camera):
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:
         """Return a still JPEG image from the camera."""
-        # If live MJPEG stream is already running (bound to UDP 9078), return latest frame
-        if self._streaming_mjpeg:
+        # If a live stream (MJPEG or HomeKit relay) is already bound to UDP 9078, return cached frame
+        if self._streaming_mjpeg or self._relay.is_streaming:
             return self._last_image
 
-        # If idle and we already have a cached thumbnail, avoid waking up the intercom on dashboard polls
+        # If idle and we already have a cached thumbnail, avoid waking up the intercom on dashboard/HomeKit polls
         if not self._client.is_video_active and self._last_image is not None:
             return self._last_image
 
@@ -216,7 +336,7 @@ class HometouchCamera(Camera):
         if self._get_custom_url():
             return await super().handle_async_mjpeg_stream(request)
 
-        sdp_path = await self._ensure_sip_video(duration=45)
+        sdp_path = await self._ensure_sip_video(duration=MAX_STREAM_DURATION)
         if not sdp_path:
             return await super().handle_async_mjpeg_stream(request)
 
@@ -242,6 +362,7 @@ class HometouchCamera(Camera):
 
         proc = None
         self._streaming_mjpeg = True
+        started = time.monotonic()
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -250,9 +371,9 @@ class HometouchCamera(Camera):
             )
             assert proc.stdout is not None
             buf = bytearray()
-            while True:
+            while time.monotonic() - started < MAX_STREAM_DURATION:
                 try:
-                    chunk = await asyncio.wait_for(proc.stdout.read(16384), timeout=10.0)
+                    chunk = await asyncio.wait_for(proc.stdout.read(16384), timeout=8.0)
                 except asyncio.TimeoutError:
                     _LOGGER.debug("Timeout lettura frame MJPEG per %s", self.name)
                     break
