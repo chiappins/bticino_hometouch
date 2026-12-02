@@ -255,6 +255,7 @@ class HometouchClient:
         self.active_devaddr: str | None = None
         self._video_stop_event = threading.Event()
         self._video_lock = threading.Lock()
+        self._last_video_end_ts: float = 0.0
 
     @property
     def is_call_active(self) -> bool:
@@ -551,6 +552,13 @@ class HometouchClient:
         if not self._video_lock.acquire(blocking=False):
             _LOGGER.debug("Sessione video SIP già in corso, salto avvio duplicato")
             return self.is_video_active
+
+        # Anti-chatter cooldown: prevent rapid relay click loops on the physical intercom
+        since_last = time.monotonic() - self._last_video_end_ts
+        if self._last_video_end_ts > 0 and since_last < 4.0:
+            _LOGGER.debug("Cooldown anti-rimbalzo SIP attivo (%.1fs < 4.0s), salto avvio", since_last)
+            self._video_lock.release()
+            return False
 
         self._video_stop_event.clear()
         target_uri = f"sip:MHT@{self.sip_domain}"
@@ -876,6 +884,7 @@ class HometouchClient:
                     pass
             self.is_video_active = False
             self.active_devaddr = None
+            self._last_video_end_ts = time.monotonic()
             if loop and loop.is_running():
                 loop.call_soon_threadsafe(self.video_ready_event.clear)
             self._video_lock.release()

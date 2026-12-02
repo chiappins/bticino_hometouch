@@ -210,7 +210,15 @@ class HometouchCamera(Camera):
         self._attr_name = name
         self._attr_icon = icon
         self._attr_unique_id = f"{entry.entry_id}_{unique_id_suffix}"
-        self._attr_supported_features = CameraEntityFeature.STREAM
+        # Keep STREAM feature disabled unless a custom RTSP URL is configured:
+        # HA's built-in stream/go2rtc component retries aggressively in a loop on temporary
+        # streams, causing repeated physical relay clicks on the intercom.
+        # HA UI will cleanly use handle_async_mjpeg_stream (1 click ON / 1 click OFF),
+        # while HomeKit Bridge still reads stream_source() directly on demand.
+        if self._get_custom_url():
+            self._attr_supported_features = CameraEntityFeature.STREAM
+        else:
+            self._attr_supported_features = CameraEntityFeature(0)
         self._last_image: bytes | None = None
         self._streaming_mjpeg = False
 
